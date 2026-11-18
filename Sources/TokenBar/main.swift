@@ -2805,7 +2805,10 @@ enum CollectorError: LocalizedError {
         // being signed into the Claude desktop app does not populate the CLI
         // credentials TokenBar can read, so "run `claude` to login" was
         // misleading for anyone whose only login lives in the desktop app.
-        case .loginRequired: "Token expired — see menu ▸ Claude Token"
+        // Point at the login that grants the scopes this endpoint needs. The
+        // Claude Token menu takes a `claude setup-token` token, which carries
+        // user:inference but not user:profile and so cannot read usage.
+        case .loginRequired: "Login expired — run `claude auth login`"
         case .noCredentials: "No token — see menu ▸ Claude Token"
         case .tokenRejected: "Token rejected — see menu ▸ Claude Token"
         }
