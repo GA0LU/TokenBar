@@ -1470,6 +1470,9 @@ actor GeminiUsageCollector: UsageCollecting {
                 let bootstrap = try await fetchBootstrap(session: session)
                 return try await fetchUsage(session: session, bootstrap: bootstrap)
             } catch {
+                if CommandLine.arguments.contains("--print-gemini-usage") {
+                    FileHandle.standardError.write(Data(("[try] " + error.localizedDescription + "\n").utf8))
+                }
                 lastError = error
                 if !Self.isAuthenticationError(error) {
                     throw error
@@ -1497,16 +1500,44 @@ actor GeminiUsageCollector: UsageCollecting {
         }
         request.setValue(session.cookieHeader, forHTTPHeaderField: "Cookie")
 
+        // Google turns a navigation that lacks the browser's fetch-metadata
+        // headers into a passive sign-in check, which lands on accounts.google.com
+        // instead of the usage page.
+        request.setValue("document", forHTTPHeaderField: "Sec-Fetch-Dest")
+        request.setValue("navigate", forHTTPHeaderField: "Sec-Fetch-Mode")
+        request.setValue("none", forHTTPHeaderField: "Sec-Fetch-Site")
+        request.setValue("?1", forHTTPHeaderField: "Sec-Fetch-User")
+        request.setValue("1", forHTTPHeaderField: "Upgrade-Insecure-Requests")
+        request.setValue(#""Chromium";v="137", "Not;A=Brand";v="24", "Google Chrome";v="137""#,
+                         forHTTPHeaderField: "Sec-CH-UA")
+        request.setValue("?0", forHTTPHeaderField: "Sec-CH-UA-Mobile")
+        request.setValue("\"macOS\"", forHTTPHeaderField: "Sec-CH-UA-Platform")
+        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                         forHTTPHeaderField: "Accept")
+
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             throw CollectorError.message("Gemini usage page: HTTP \(status)")
         }
+        // A profile that is not signed in gets redirected to the account chooser,
+        // which still answers 200. Without this the collector went on to call
+        // batchexecute with the sign-in page's parameters, got a 400, and — since
+        // 400 is not an auth error — gave up instead of trying the next profile.
+        if let host = (response as? HTTPURLResponse)?.url?.host, !host.hasSuffix("gemini.google.com") {
+            throw CollectorError.message("Gemini login required in Chrome")
+        }
         guard let html = String(data: data, encoding: .utf8) else {
             throw CollectorError.message("Gemini usage page: unreadable response")
         }
         return Bootstrap(
-            buildLabel: Self.firstMatch(#"boq_assistant-bard-web-server_[A-Za-z0-9._-]+"#, in: html),
+            // Google renamed the service from boq_assistant-bard-web-server to
+            // boq_gemini-web-uiserver, which left the build label empty and made
+            // batchexecute answer 400. Read the label from `cfb2h`, the field
+            // that carries it, and keep a name-agnostic pattern as a fallback.
+            buildLabel: Self.firstMatch(#""cfb2h"\s*:\s*"([^"]+)""#, in: html)
+                ?? Self.firstMatch(#"\[\s*"cfb2h"\s*,\s*"([^"]+)""#, in: html)
+                ?? Self.firstMatch(#"boq_[a-z0-9-]+_\d{8}\.\d+_p\d+"#, in: html),
             fSid: Self.firstMatch(#""FdrFJe"\s*:\s*"(-?\d+)""#, in: html)
                 ?? Self.firstMatch(#"\[\s*"FdrFJe"\s*,\s*"(-?\d+)""#, in: html)
                 ?? Self.firstMatch(#"f\.sid=(-?\d+)"#, in: html),
@@ -1556,10 +1587,30 @@ actor GeminiUsageCollector: UsageCollecting {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else {
+        if status == 200 {
+            return try Self.parseUsageResponse(data)
+        }
+        // batchexecute needs an `at` token, which the page only materialises in
+        // JavaScript — it is no longer in the HTML we fetch. A call without one
+        // is answered 400, and that answer carries a fresh token, so take it
+        // from there and run the request again.
+        guard
+            status == 400,
+            let body = String(data: data, encoding: .utf8),
+            let token = Self.firstMatch(#"\["xsrf","([^"]+)""#, in: body)
+        else {
             throw CollectorError.message("Gemini usage API: HTTP \(status)")
         }
-        return try Self.parseUsageResponse(data)
+        request.httpBody = Self.formBody([
+            "f.req": #"[[["jSf9Qc","[]",null,"generic"]]]"#,
+            "at": token
+        ])
+        let (retryData, retryResponse) = try await URLSession.shared.data(for: request)
+        let retryStatus = (retryResponse as? HTTPURLResponse)?.statusCode ?? 0
+        guard retryStatus == 200 else {
+            throw CollectorError.message("Gemini usage API: HTTP \(retryStatus)")
+        }
+        return try Self.parseUsageResponse(retryData)
     }
 
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
