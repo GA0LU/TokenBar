@@ -470,7 +470,11 @@ enum ChromeCookieStore {
         "__Secure-1PAPISID", "__Secure-3PAPISID",
         "__Secure-1PSIDTS", "__Secure-3PSIDTS",
         "__Secure-1PSIDCC", "__Secure-3PSIDCC",
-        "NID"
+        "NID",
+        // Session cookies scoped to gemini.google.com itself. Without them the
+        // account cookies alone only prove a Google sign-in, and the usage page
+        // bounces to the account chooser — the redirect even asks for `osid=1`.
+        "OSID", "__Secure-OSID", "COMPASS"
     ]
 
     static func googleCookieHeader() throws -> String {
@@ -1433,6 +1437,19 @@ actor ClaudeUsageCollector: UsageCollecting {
 /// gemini.google.com/usage. The request reuses the user's local Chrome Google
 /// session cookies at runtime; TokenBar does not persist or log those cookies.
 actor GeminiUsageCollector: UsageCollecting {
+    /// URLSession sets its own Cookie header from the shared store whenever it
+    /// holds cookies for the host, overriding the one built from Chrome's. A
+    /// redirect to the sign-in page leaves its cookies in that store, so every
+    /// later request carried those instead and kept landing on sign-in. Use a
+    /// session that neither stores nor sends cookies of its own.
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        return URLSession(configuration: configuration)
+    }()
+
     let provider: Provider = .gemini
 
     private var cached: UsageSnapshot?
@@ -1470,9 +1487,6 @@ actor GeminiUsageCollector: UsageCollecting {
                 let bootstrap = try await fetchBootstrap(session: session)
                 return try await fetchUsage(session: session, bootstrap: bootstrap)
             } catch {
-                if CommandLine.arguments.contains("--print-gemini-usage") {
-                    FileHandle.standardError.write(Data(("[try] " + error.localizedDescription + "\n").utf8))
-                }
                 lastError = error
                 if !Self.isAuthenticationError(error) {
                     throw error
@@ -1515,7 +1529,7 @@ actor GeminiUsageCollector: UsageCollecting {
         request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                          forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             throw CollectorError.message("Gemini usage page: HTTP \(status)")
@@ -1585,7 +1599,7 @@ actor GeminiUsageCollector: UsageCollecting {
         }
         request.httpBody = Self.formBody(fields)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 200 {
             return try Self.parseUsageResponse(data)
@@ -1605,7 +1619,7 @@ actor GeminiUsageCollector: UsageCollecting {
             "f.req": #"[[["jSf9Qc","[]",null,"generic"]]]"#,
             "at": token
         ])
-        let (retryData, retryResponse) = try await URLSession.shared.data(for: request)
+        let (retryData, retryResponse) = try await Self.session.data(for: request)
         let retryStatus = (retryResponse as? HTTPURLResponse)?.statusCode ?? 0
         guard retryStatus == 200 else {
             throw CollectorError.message("Gemini usage API: HTTP \(retryStatus)")
